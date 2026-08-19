@@ -15,7 +15,14 @@ export function servePublicFiles () {
   return ({ params, query }: Request, res: Response, next: NextFunction) => {
     const file = params.file
 
-    if (!file.includes('/')) {
+    let decodedFile = file
+    try {
+      decodedFile = decodeURIComponent(file)
+    } catch (err) {
+      // Ignore URIError
+    }
+
+    if (!file.includes('/') && !file.includes('\\') && !decodedFile.includes('/') && !decodedFile.includes('\\')) {
       verify(file, res, next)
     } else {
       res.status(403)
@@ -30,7 +37,17 @@ export function servePublicFiles () {
       challengeUtils.solveIf(challenges.directoryListingChallenge, () => { return file.toLowerCase() === 'acquisitions.md' })
       verifySuccessfulPoisonNullByteExploit(file)
 
-      res.sendFile(path.resolve('ftp/', file))
+      const ftpPath = path.resolve('ftp')
+      const resolvedPath = path.resolve('ftp', file)
+      const relative = path.relative(ftpPath, resolvedPath)
+
+      if (relative.startsWith('..') || path.isAbsolute(relative)) {
+        res.status(403)
+        next(new Error('Directory traversal is not allowed!'))
+        return
+      }
+
+      res.sendFile(resolvedPath)
     } else {
       res.status(403)
       next(new Error('Only .md and .pdf files are allowed!'))
