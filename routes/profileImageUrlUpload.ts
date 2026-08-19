@@ -7,11 +7,67 @@ import fs from 'node:fs'
 import { Readable } from 'node:stream'
 import { finished } from 'node:stream/promises'
 import { type Request, type Response, type NextFunction } from 'express'
+import dns from 'node:dns'
 
 import * as security from '../lib/insecurity'
 import { UserModel } from '../models/user'
 import * as utils from '../lib/utils'
 import logger from '../lib/logger'
+
+function isPrivateIPv4 (ip: string): boolean {
+  const parts = ip.split('.').map(Number)
+  if (parts.length !== 4 || parts.some(isNaN)) {
+    return false
+  }
+  const [a, b, c, d] = parts
+  if (a === 127) return true
+  if (a === 10) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 168) return true
+  if (a === 169 && b === 254) return true
+  if (a === 0) return true
+  if (a >= 224) return true
+  return false
+}
+
+function isPrivateIPv6 (ip: string): boolean {
+  const normalized = ip.toLowerCase()
+  if (normalized === '::1' || normalized === '0:0:0:0:0:0:0:1') return true
+  if (normalized === '::' || normalized === '0:0:0:0:0:0:0:0') return true
+  if (normalized.startsWith('fe80:') || normalized.startsWith('fe90:') || normalized.startsWith('fea0:') || normalized.startsWith('feb0:')) return true
+  if (normalized.startsWith('fc') || normalized.startsWith('fd')) return true
+  return false
+}
+
+function isPrivateIP (ip: string): boolean {
+  if (ip.includes(':')) {
+    const ipv4MappedMatch = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i)
+    if (ipv4MappedMatch) {
+      return isPrivateIPv4(ipv4MappedMatch[1])
+    }
+    return isPrivateIPv6(ip)
+  }
+  return isPrivateIPv4(ip)
+}
+
+async function validateUrlForSsrf (urlStr: string): Promise<string> {
+  const parsedUrl = new URL(urlStr)
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error('Only HTTP and HTTPS protocols are allowed')
+  }
+
+  let hostname = parsedUrl.hostname
+  if (hostname.startsWith('[') && hostname.endsWith(']')) {
+    hostname = hostname.slice(1, -1)
+  }
+
+  const { address } = await dns.promises.lookup(hostname)
+  if (isPrivateIP(address)) {
+    throw new Error('Access to private/local network addresses is restricted')
+  }
+
+  return parsedUrl.toString()
+}
 
 export function profileImageUrlUpload () {
   return async (req: Request, res: Response, next: NextFunction) => {
@@ -21,8 +77,28 @@ export function profileImageUrlUpload () {
       const loggedInUser = security.authenticatedUsers.get(req.cookies.token)
       if (loggedInUser) {
         try {
-          const response = await fetch(url)
-          if (!response.ok || !response.body) {
+          let currentUrl = url
+          let response: any = null
+          let redirectsFollowed = 0
+          const maxRedirects = 5
+
+          while (redirectsFollowed < maxRedirects) {
+            currentUrl = await validateUrlForSsrf(currentUrl)
+            response = await fetch(currentUrl, { redirect: 'manual' })
+
+            if (response.status >= 300 && response.status < 400) {
+              const location = response.headers.get('location')
+              if (!location) {
+                break
+              }
+              currentUrl = new URL(location, currentUrl).toString()
+              redirectsFollowed++
+            } else {
+              break
+            }
+          }
+
+          if (!response || !response.ok || !response.body) {
             throw new Error('url returned a non-OK status code or an empty body')
           }
           const ext = ['jpg', 'jpeg', 'png', 'svg', 'gif'].includes(url.split('.').slice(-1)[0].toLowerCase()) ? url.split('.').slice(-1)[0].toLowerCase() : 'jpg'
